@@ -53,6 +53,7 @@ import '../../styles/editor.css';
             <span class="prefix">hudsonmp.me/essays/</span><input id="slug" type="text" spellcheck="false" autocomplete="off" aria-label="slug" />
           </label>
           <label class="check"><input type="checkbox" id="is-private" /> private</label>
+          <input id="essay-pw" type="text" class="field" placeholder="password for this essay" autocomplete="off" spellcheck="false" aria-label="password for this essay" hidden />
           <button type="button" id="do-publish" class="primary">publish</button>
         </div>
         <p class="status" id="publish-status" role="status"></p>
@@ -62,19 +63,8 @@ import '../../styles/editor.css';
         <h3>essays</h3>
         <ul id="essay-admin"></ul>
         <p class="status" id="admin-status" role="status"></p>
+        <p class="fine">each private essay has its own password, and no two essays can share one. readers enter it once per browser and aren't asked again for that essay. changing a password re-encrypts that essay, so its readers will need the new one.</p>
         <p class="fine">making a published essay private doesn't remove its earlier public versions from git history.</p>
-      </section>
-
-      <section>
-        <h3>passwords for private essays</h3>
-        <p class="fine">any one of these opens every private essay; readers enter it once per browser. changing them re-encrypts all private essays, so readers will need a current one.</p>
-        <ul id="pw-list"></ul>
-        <div class="row">
-          <input id="pw-new" type="text" class="field" placeholder="new password" autocomplete="off" spellcheck="false" aria-label="new password" />
-          <button type="button" id="pw-add">add</button>
-          <button type="button" id="pw-save" class="primary">save passwords</button>
-        </div>
-        <p class="status" id="pw-status" role="status"></p>
       </section>
     </div>
 
@@ -142,18 +132,20 @@ import '../../styles/editor.css';
     outline: none;
   }
   #slug { width: 15em; }
-  #essay-admin,
-  #pw-list { list-style: none; padding: 0; margin: 0; }
-  #essay-admin li,
-  #pw-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2em 0.9em; padding: 0.25em 0; border-bottom: 0.5px solid #eee; }
+  #essay-pw { width: 13em; }
+  #essay-pw[hidden] { display: none; }
+  #essay-admin { list-style: none; padding: 0; margin: 0; }
+  #essay-admin li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2em 0.9em; padding: 0.25em 0; border-bottom: 0.5px solid #eee; }
   #essay-admin .t { flex: 1; min-width: 10em; }
   #essay-admin .t a { color: #000; }
   #essay-admin .meta { color: #999; font-size: 0.85em; }
-  #essay-admin .empty,
-  #pw-list .empty { color: #999; border: 0; }
+  #essay-admin .empty { color: #999; border: 0; }
   #essay-admin button.danger:hover,
   #essay-admin button.confirm { color: #b00; }
-  #pw-list .field { flex: 1; min-width: 8em; }
+  #essay-admin .pw { display: inline-flex; align-items: baseline; gap: 0.6em; }
+  #essay-admin .pw[hidden] { display: none; }
+  #essay-admin .pw .field { width: 11em; }
+  #essay-admin .pw .field.unset::placeholder { color: #b00; }
 
   #editor .pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   #editor .pane[hidden] { display: none; }
@@ -540,13 +532,11 @@ import '../../styles/editor.css';
   // ---- publishing screen (dev server writes files; hudsonmp.me commits to GitHub) ---------------------
   const slugInput = $<HTMLInputElement>('slug');
   const isPrivate = $<HTMLInputElement>('is-private');
+  const essayPw = $<HTMLInputElement>('essay-pw');
   const doPublish = $<HTMLButtonElement>('do-publish');
   const status = $('publish-status');
   const adminList = $('essay-admin');
   const adminStatus = $('admin-status');
-  const pwList = $('pw-list');
-  const pwNew = $<HTMLInputElement>('pw-new');
-  const pwStatus = $('pw-status');
   const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const CHUNK = 3_000_000; // base64 characters per upload request (a multiple of 4, so each piece decodes alone)
   const UNREACHABLE = "can't reach the publishing server";
@@ -557,8 +547,14 @@ import '../../styles/editor.css';
   type Essay = { slug: string; title: string; date: string; private: boolean };
   let exists = false;
   let checkTimer = 0;
-  let passwords: string[] = [];   // saved on the server
-  let pwDraft: string[] = [];     // being edited here
+  let essays: Essay[] = [];
+  // every private essay's own password, as saved on the server; null = still opened by the old shared passwords
+  let passwords: Record<string, string | null> = {};
+  let pwTyped = false; // the publish password field holds something typed here, not the essay's saved password
+
+  /** Another private essay already using `pw`, if any (the server checks this too). */
+  const takenBy = (pw: string, slug: string) =>
+    Object.keys(passwords).find((s) => s !== slug && passwords[s] !== null && passwords[s]!.normalize('NFC') === pw.normalize('NFC'));
 
   async function api<T = any>(path: string, payload: object = {}): Promise<T> {
     let r: Response;
@@ -610,6 +606,7 @@ import '../../styles/editor.css';
       if (slugInput.value !== slug) return;
       exists = !!j.exists;
       if (exists) isPrivate.checked = !!j.private;
+      syncPw();
       status.textContent = exists ? `an essay already lives here (${j.private ? 'private' : 'public'}); publishing will replace it` : 'new page';
       doPublish.textContent = exists ? 'replace' : 'publish';
     } catch {
@@ -626,16 +623,29 @@ import '../../styles/editor.css';
     checkTimer = window.setTimeout(checkSlug, 200);
   });
   slugInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doPublish.click(); } });
+  /** Show the password field for a private draft, filled with the essay's saved password unless one was typed. */
+  function syncPw() {
+    essayPw.hidden = !isPrivate.checked;
+    const saved = passwords[slugInput.value];
+    if (!pwTyped) essayPw.value = saved ?? '';
+    essayPw.placeholder = saved === null ? 'set a password for this essay' : 'password for this essay';
+  }
+  essayPw.addEventListener('input', () => { pwTyped = !!essayPw.value; });
+  essayPw.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doPublish.click(); } });
   isPrivate.addEventListener('change', () => {
-    if (isPrivate.checked && !passwords.length) status.textContent = 'add and save a password below before publishing privately';
+    syncPw();
+    if (isPrivate.checked && !essayPw.value) essayPw.focus();
   });
 
   doPublish.addEventListener('click', async () => {
     const p = parts();
     const slug = slugInput.value;
+    const password = isPrivate.checked ? essayPw.value.trim() : '';
     if (!p.title) { status.textContent = 'add a title first (edit tab)'; return; }
     if (!p.body.trim()) { status.textContent = 'nothing to publish yet'; return; }
-    if (isPrivate.checked && !passwords.length) { status.textContent = 'add and save a password below before publishing privately'; pwNew.focus(); return; }
+    if (isPrivate.checked && !password) { status.textContent = 'give this essay a password first'; essayPw.focus(); return; }
+    const taken = isPrivate.checked && takenBy(password, slug);
+    if (taken) { status.textContent = `/essays/${taken} already uses that password; every essay needs its own`; essayPw.select(); return; }
 
     // images that are still remote links: try once more to turn them into files
     let body = p.body;
@@ -676,7 +686,10 @@ import '../../styles/editor.css';
         assets.push({ name: n, type: a.type, id: up.id });
       }
       status.textContent = isPrivate.checked ? 'encrypting and publishing…' : 'publishing…';
-      await api('/__essays/publish', { slug, title: p.title, date: p.date, body, assets, overwrite: exists, private: isPrivate.checked });
+      const j = await api<{ passwords?: Record<string, string | null> }>('/__essays/publish', {
+        slug, title: p.title, date: p.date, body, assets, overwrite: exists, private: isPrivate.checked, password,
+      });
+      if (j.passwords) { passwords = j.passwords; pwTyped = false; syncPw(); }
       say(status, ok, slug);
       exists = true;
       doPublish.textContent = 'replace';
@@ -684,7 +697,7 @@ import '../../styles/editor.css';
     } catch (e) {
       clearFlash();
       const err = e as Error & { status?: number };
-      if (err.status === 409) { exists = true; doPublish.textContent = 'replace'; status.textContent = 'an essay already lives here, click replace to overwrite it'; }
+      if (err.status === 409 && err.message === 'exists') { exists = true; doPublish.textContent = 'replace'; status.textContent = 'an essay already lives here, click replace to overwrite it'; }
       else status.textContent = err.message;
     } finally {
       doPublish.disabled = false;
@@ -692,12 +705,14 @@ import '../../styles/editor.css';
   });
 
   // -- published essays
-  function renderEssays(list: Essay[]) {
-    if (!list.length) {
+  let listed = false;
+  function renderEssays() {
+    if (!listed) return;
+    if (!essays.length) {
       adminList.innerHTML = '<li class="empty">nothing published yet</li>';
       return;
     }
-    adminList.replaceChildren(...list.map((e) => {
+    adminList.replaceChildren(...essays.map((e) => {
       const li = document.createElement('li');
       const t = document.createElement('span');
       t.className = 't';
@@ -714,8 +729,42 @@ import '../../styles/editor.css';
       const box = document.createElement('input');
       box.type = 'checkbox';
       box.checked = e.private;
-      box.addEventListener('change', () => setPrivacy(e, box));
       label.append(box, ' private');
+
+      // the essay's own password: shown for private essays, asked for when a public one is made private
+      const pw = document.createElement('span');
+      pw.className = 'pw';
+      const field = document.createElement('input');
+      field.type = 'text';
+      field.className = 'field';
+      field.spellcheck = false;
+      field.autocomplete = 'off';
+      field.setAttribute('aria-label', `password for ${e.title}`);
+      const set = document.createElement('button');
+      set.type = 'button';
+      const saved = passwords[e.slug];
+      if (e.private) {
+        field.value = saved ?? '';
+        field.placeholder = saved === null ? 'old shared passwords: set its own' : 'password';
+        field.classList.toggle('unset', saved === null);
+        set.textContent = saved ? 'change password' : 'set password';
+        set.disabled = true;
+        field.addEventListener('input', () => { set.disabled = !field.value.trim() || field.value.trim() === saved; });
+        set.addEventListener('click', () => setPassword(e, field, set));
+      } else {
+        pw.hidden = true;
+        field.placeholder = 'password for this essay';
+        set.textContent = 'make private';
+        set.addEventListener('click', () => setPrivacy(e, true, box, field, set));
+      }
+      field.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (!set.disabled) set.click(); } });
+      pw.append(field, set);
+
+      box.addEventListener('change', () => {
+        if (e.private) { if (!box.checked) setPrivacy(e, false, box, field, set); return; }
+        pw.hidden = !box.checked; // going private waits for its password
+        if (box.checked) field.focus();
+      });
 
       const del = document.createElement('button');
       del.type = 'button';
@@ -732,30 +781,63 @@ import '../../styles/editor.css';
         clearTimeout(armed);
         remove(e, del);
       });
-      li.append(t, label, del);
+      li.append(t, label, pw, del);
       return li;
     }));
   }
 
   async function loadEssays() {
-    try { renderEssays((await api<{ essays: Essay[] }>('/__essays/list')).essays); }
+    try { essays = (await api<{ essays: Essay[] }>('/__essays/list')).essays; listed = true; renderEssays(); }
     catch (e) { adminList.innerHTML = ''; adminStatus.textContent = (e as Error).message; }
   }
 
-  async function setPrivacy(e: Essay, box: HTMLInputElement) {
-    const to = box.checked;
-    if (to && !passwords.length) { box.checked = false; adminStatus.textContent = 'add and save a password below first'; return; }
-    box.disabled = true;
-    adminStatus.textContent = to ? `encrypting "${e.title}"…` : `decrypting "${e.title}"…`;
+  /** Says why `password` can't be used for `slug`, or returns false. */
+  function refuse(password: string, slug: string, field: HTMLInputElement, title: string) {
+    const taken = password && takenBy(password, slug);
+    if (password && !taken) return false;
+    adminStatus.textContent = taken ? `/essays/${taken} already uses that password; every essay needs its own` : `give "${title}" a password first`;
+    field.focus();
+    field.select();
+    return true;
+  }
+
+  async function setPrivacy(e: Essay, to: boolean, box: HTMLInputElement, field: HTMLInputElement, btn: HTMLButtonElement) {
+    const password = field.value.trim();
+    if (to && refuse(password, e.slug, field, e.title)) return;
+    box.disabled = field.disabled = btn.disabled = true;
+    adminStatus.textContent = to ? `encrypting "${e.title}" with its password…` : `decrypting "${e.title}"…`;
     const ok = `"${e.title}" is now ${to ? 'private' : 'public'} · ${liveNote()}`;
     setFlash({ target: 'admin-status', text: ok });
     try {
-      renderEssays((await api<{ essays: Essay[] }>('/__essays/privacy', { slug: e.slug, private: to })).essays);
+      const j = await api<{ essays: Essay[]; passwords: Record<string, string | null> }>('/__essays/privacy', { slug: e.slug, private: to, password });
+      essays = j.essays;
+      passwords = j.passwords;
+      renderEssays();
+      if (slugInput.value === e.slug) checkSlug(); // keep the draft's private box in step
       adminStatus.textContent = ok;
     } catch (err) {
       clearFlash();
-      box.checked = !to;
-      box.disabled = false;
+      if (!to) box.checked = true;
+      box.disabled = field.disabled = btn.disabled = false;
+      adminStatus.textContent = (err as Error).message;
+    }
+  }
+
+  async function setPassword(e: Essay, field: HTMLInputElement, btn: HTMLButtonElement) {
+    const password = field.value.trim();
+    if (refuse(password, e.slug, field, e.title)) return;
+    field.disabled = btn.disabled = true;
+    adminStatus.textContent = `re-encrypting "${e.title}" with its new password…`;
+    const ok = `new password for "${e.title}" saved; its readers will need it · ${liveNote()}`;
+    setFlash({ target: 'admin-status', text: ok });
+    try {
+      passwords = (await api<{ passwords: Record<string, string | null> }>('/__essays/passwords', { slug: e.slug, password })).passwords;
+      renderEssays();
+      if (slugInput.value === e.slug) { pwTyped = false; syncPw(); }
+      adminStatus.textContent = ok;
+    } catch (err) {
+      clearFlash();
+      field.disabled = btn.disabled = false;
       adminStatus.textContent = (err as Error).message;
     }
   }
@@ -765,7 +847,9 @@ import '../../styles/editor.css';
     const ok = `deleted "${e.title}" · ${liveNote('remove it from the site')}`;
     setFlash({ target: 'admin-status', text: ok });
     try {
-      renderEssays((await api<{ essays: Essay[] }>('/__essays/delete', { slug: e.slug })).essays);
+      essays = (await api<{ essays: Essay[] }>('/__essays/delete', { slug: e.slug })).essays;
+      delete passwords[e.slug];
+      renderEssays();
       adminStatus.textContent = ok;
       if (slugInput.value === e.slug) checkSlug();
     } catch (err) {
@@ -775,70 +859,13 @@ import '../../styles/editor.css';
     }
   }
 
-  // -- reader passwords
-  const pwDirty = () => pwDraft.length !== passwords.length || pwDraft.some((p, i) => p !== passwords[i]);
-  function renderPasswords() {
-    if (!pwDraft.length) pwList.innerHTML = '<li class="empty">no passwords yet</li>';
-    else pwList.replaceChildren(...pwDraft.map((p, i) => {
-      const li = document.createElement('li');
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'field';
-      input.value = p;
-      input.spellcheck = false;
-      input.setAttribute('aria-label', `password ${i + 1}`);
-      input.addEventListener('input', () => { pwDraft[i] = input.value; markPw(); });
-      const rm = document.createElement('button');
-      rm.type = 'button';
-      rm.textContent = 'remove';
-      rm.addEventListener('click', () => { pwDraft.splice(i, 1); renderPasswords(); markPw(); });
-      li.append(input, rm);
-      return li;
-    }));
-  }
-  function markPw() { pwStatus.textContent = pwDirty() ? 'unsaved changes' : ''; }
-
-  function addPassword() {
-    const v = pwNew.value.trim();
-    if (!v) return;
-    if (pwDraft.includes(v)) { pwStatus.textContent = 'already added'; return; }
-    pwDraft.push(v);
-    pwNew.value = '';
-    renderPasswords();
-    markPw();
-  }
-  $('pw-add').addEventListener('click', addPassword);
-  pwNew.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addPassword(); } });
-
-  $('pw-save').addEventListener('click', async () => {
-    if (pwNew.value.trim()) addPassword();
-    const next = pwDraft.map((p) => p.trim()).filter(Boolean);
-    const btn = $<HTMLButtonElement>('pw-save');
-    btn.disabled = true;
-    pwStatus.textContent = 'saving and re-encrypting private essays…';
-    const ok = 'passwords saved';
-    setFlash({ target: 'pw-status', text: `${ok} · private essays re-encrypted; ${liveNote()}` });
-    try {
-      const j = await api<{ passwords: string[]; resealed: number }>('/__essays/passwords', { passwords: next });
-      passwords = j.passwords;
-      pwDraft = [...passwords];
-      renderPasswords();
-      pwStatus.textContent = j.resealed ? `${ok} · re-encrypted ${j.resealed} private essay${j.resealed > 1 ? 's' : ''}; ${liveNote()}` : ok;
-      setFlash({ target: 'pw-status', text: pwStatus.textContent }); // survives the reload the re-encryption triggers
-    } catch (e) {
-      clearFlash();
-      pwStatus.textContent = (e as Error).message;
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
+  // -- each private essay's password (sealed on the server with the publish password)
   async function loadPasswords() {
     try {
-      passwords = (await api<{ passwords: string[] }>('/__essays/passwords')).passwords;
-      pwDraft = [...passwords];
-      renderPasswords();
-    } catch (e) { pwStatus.textContent = (e as Error).message; }
+      passwords = (await api<{ passwords: Record<string, string | null> }>('/__essays/passwords')).passwords;
+      renderEssays();
+      syncPw();
+    } catch (e) { adminStatus.textContent = (e as Error).message; }
   }
 
   let slugChecked: Promise<void> = Promise.resolve();
@@ -857,7 +884,8 @@ import '../../styles/editor.css';
     show(view);
     if (!f) return;
     await slugChecked; // don't let the slug check overwrite the message
-    say($(f.target), f.text, f.slug);
+    const el = document.getElementById(f.target); // a flash saved by an older version of this page may name a gone element
+    if (el) say(el, f.text, f.slug);
   }
 
   // ---- start ----------------------------------------------------------------------------------------------------

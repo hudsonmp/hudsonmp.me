@@ -27,14 +27,20 @@ const date = meta.date || '';
     {date && <p class="essay-date">{date}</p>}
 
     {isPrivate && (
-      <form id="unlock" class="essay-unlock" autocomplete="off">
+      <form id="unlock" class="essay-unlock" autocomplete="off" data-slug={slug}>
         <p>this essay is private.</p>
         <input id="unlock-pw" type="password" placeholder="password" aria-label="password" />
         <span id="unlock-msg" role="status"></span>
       </form>
       <script is:inline>
-        // decide before first paint: a reader who already entered a password never sees the prompt flash
-        try { if (JSON.parse(localStorage.getItem('essay-reader-passwords') || '[]').length) document.getElementById('unlock').hidden = true; } catch (e) {}
+        // decide before first paint: a reader who already opened this essay never sees the prompt flash
+        (function () {
+          try {
+            var f = document.getElementById('unlock');
+            var saved = JSON.parse(localStorage.getItem('essay-passwords') || '{}');
+            if (saved && typeof saved[f.dataset.slug] === 'string') f.hidden = true;
+          } catch (e) {}
+        })();
       </script>
     )}
 
@@ -74,17 +80,28 @@ const date = meta.date || '';
     mountToc(root, toc);
     mountToc(root, tocInline);
   } else {
-    // Private essay: try passwords this reader already entered (any private essay), else ask.
+    // Private essay: every essay has its own password. Try the one this browser saved for this essay, else ask.
     // Code for decrypting/rendering is loaded only here, so public essays stay light.
-    const SAVED = 'essay-reader-passwords';
+    const SAVED = 'essay-passwords';         // { <slug>: password }, one entry per essay this browser has opened
+    const LEGACY = 'essay-reader-passwords'; // before per-essay passwords: one list, tried on every private essay
     const form = document.getElementById('unlock') as HTMLFormElement;
     const input = document.getElementById('unlock-pw') as HTMLInputElement;
     const msg = document.getElementById('unlock-msg')!;
     const payload = JSON.parse(sealedEl.textContent || '{}');
+    const slug = form.dataset.slug!;
 
-    const saved = (): string[] => { try { return JSON.parse(localStorage.getItem(SAVED) ?? '[]'); } catch { return []; } };
-    const remember = (p: string) => {
-      try { localStorage.setItem(SAVED, JSON.stringify([p, ...saved().filter((x) => x !== p)].slice(0, 10))); } catch {}
+    const read = <T,>(k: string, fallback: T): T => { try { return JSON.parse(localStorage.getItem(k) ?? 'null') ?? fallback; } catch { return fallback; } };
+    const savedMap = (): Record<string, string> => {
+      const m = read<unknown>(SAVED, {});
+      return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, string>) : {};
+    };
+    const remember = (p: string) => { try { localStorage.setItem(SAVED, JSON.stringify({ ...savedMap(), [slug]: p })); } catch {} };
+    const known = (): string[] => {
+      const mine = savedMap()[slug];
+      if (typeof mine === 'string') return [mine];
+      // sealed before per-essay passwords (no `essay` field): a password saved under the old scheme may open it
+      if (!payload.essay) { const old = read<unknown>(LEGACY, []); if (Array.isArray(old)) return old.filter((p) => typeof p === 'string'); }
+      return [];
     };
 
     const lib = Promise.all([import('../../lib/seal.js'), import('../../lib/essay'), import('../../lib/toc')]);
@@ -106,11 +123,13 @@ const date = meta.date || '';
     }
 
     (async () => {
-      const known = saved();
-      if (known.length) {
-        // the form stays hidden while saved passwords are tried; it only appears if none of them opens this essay
+      const tries = known();
+      if (tries.length) {
+        // the form stays hidden while the saved password is tried; it only appears if it no longer opens this essay
+        // (e.g. the essay was given a new password)
+        form.hidden = true;
         input.disabled = true;
-        for (const p of known) if (await open(p)) return;
+        for (const p of tries) if (await open(p)) { remember(p); return; }
         input.disabled = false;
         form.hidden = false;
       }
@@ -121,7 +140,7 @@ const date = meta.date || '';
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); } });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const p = input.value;
+      const p = input.value.trim();
       if (!p) return;
       msg.textContent = 'unlocking…';
       input.disabled = true;

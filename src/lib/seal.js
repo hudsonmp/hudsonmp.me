@@ -4,7 +4,7 @@
  * The site is static and the repo is public, so a private essay is only private if it is stored encrypted:
  *   - the markdown (images inlined) is encrypted once with a random content key (AES-256-GCM)
  *   - that key is wrapped once per reader password ("slots"), each with a key derived by PBKDF2-SHA256
- *   - any one password unwraps the content key; changing passwords re-seals every private essay
+ *   - any one password unwraps the content key (each essay is sealed with only its own password; see server/publish-core.mjs)
  * Strength is the strength of the weakest password: the ciphertext is public and can be attacked offline.
  */
 

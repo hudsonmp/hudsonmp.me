@@ -19,11 +19,15 @@ the endpoints refuse with a message saying what is missing. Wrong passwords are 
 Put the same `PUBLISH_PASSWORD` in `.env.local` (ignored by git). Without it the old local-only password still works,
 but it is too weak to protect the reader-password list (see below).
 
-**Private essays** are stored encrypted (`src/lib/seal.js`); readers unlock them in the browser. The list of reader
-passwords is stored sealed with the publish password in `src/data/reader-passwords.json`, so the same list works
-locally and on the site. Signing in locally with a strong `PUBLISH_PASSWORD` migrates an old `.private/essay-passwords.json`
-into that file once; commit it. The site and your checkout share a branch, so `git pull` before committing locally
-after publishing from the site.
+**Private essays** are stored encrypted (`src/lib/seal.js`); readers unlock them in the browser. Each private essay has
+its own password (set when publishing it or making it private, changed from the essays list), and no two private essays
+may share one, so a password opens exactly one essay. A reader's browser remembers the password per essay and is not
+asked again for that essay. The passwords are stored sealed with the publish password in `src/data/reader-passwords.json`,
+so the same file works locally and on the site. Essays sealed before per-essay passwords keep opening with the old
+shared list (and readers' old saved passwords) until they are given their own password in the editor; the list is
+dropped from the file once no essay needs it. Signing in locally with a strong `PUBLISH_PASSWORD` migrates an old
+`.private/essay-passwords.json` into that file once; commit it. The site and your checkout share a branch, so `git pull`
+before committing locally after publishing from the site.
 
 Request size on Vercel is capped (about 4.5 MB), so images are uploaded one at a time and split into ~3 MB pieces when larger (25 MB per image maximum).
 

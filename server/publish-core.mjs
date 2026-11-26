@@ -6,17 +6,21 @@
  *   POST /__essays/auth      { key }                  -> { ok, mode }
  *   POST /__essays/chunk     { key, data }            -> { id }             stage one piece of a large image
  *   POST /__essays/asset     { key, name, type, data | parts:[chunkIds] } -> { name, id }   stage one image
- *   POST /__essays/publish   { key, slug, title, date, body, assets:[{name,type,id}], overwrite, private }
+ *   POST /__essays/publish   { key, slug, title, date, body, assets:[{name,type,id}], overwrite, private, password? }
  *   POST /__essays/list      { key }                  -> { essays:[{slug,title,date,private}] }
- *   POST /__essays/privacy   { key, slug, private }   -> seal / unseal an existing essay
- *   POST /__essays/delete    { key, slug }            -> remove the essay and its images
- *   POST /__essays/passwords { key, passwords? }      -> read, or replace + re-seal every private essay
+ *   POST /__essays/privacy   { key, slug, private, password? } -> seal / unseal an existing essay
+ *   POST /__essays/delete    { key, slug }            -> remove the essay, its images and its password
+ *   POST /__essays/passwords { key }                  -> { passwords: { <slug>: password | null } }, one per private essay
+ *   POST /__essays/passwords { key, slug, password }  -> change one private essay's password (re-seals that essay)
  *   POST /__essays/fetch     { key, url }             -> image bytes (server-side fetch for remote images)
  *   POST /__readings/save    { key, items }           -> src/data/readings.json
  *   POST /__readings/title   { key, url }             -> { title }
  *
- * Every POST re-checks the publish password. The reader-password list is stored sealed with that password
- * (src/data/reader-passwords.json), so the public repo holds only ciphertext.
+ * Every POST re-checks the publish password. Each private essay is sealed with its own reader password, and no two
+ * private essays may share one. Those passwords are stored sealed with the publish password
+ * (src/data/reader-passwords.json), so the public repo holds only ciphertext. Essays sealed before per-essay
+ * passwords still open with the old shared list (kept in that file as `legacy`) until they are given their own;
+ * a null in the passwords map marks them.
  */
 import { createHash } from 'node:crypto';
 import { seal, unseal } from '../src/lib/seal.js';
@@ -106,38 +110,81 @@ export function createPublisher({ store, verify, log = () => {} }) {
       .sort((a, b) => b.date.localeCompare(a.date) || a.slug.localeCompare(b.slug));
   }
 
-  // -- reader passwords: sealed with the publish password so the public repo only holds ciphertext
-  async function readPasswords(key) {
+  const privateSlugs = async () => new Set((await listEssays()).filter((e) => e.private).map((e) => e.slug));
+
+  // -- reader passwords, one per private essay: { essays: { <slug>: password }, legacy: [old shared passwords] },
+  //    sealed with the publish password so the public repo only holds ciphertext
+  async function readSecrets(key) {
     const raw = await store.read(PASSWORDS_FILE);
+    let data;
     if (raw !== null) {
       const text = await unseal(JSON.parse(raw), key);
-      if (text === null) throw fail(409, `can't open ${PASSWORDS_FILE} with this publish password (was it changed?)`);
-      return JSON.parse(text).passwords ?? [];
+      if (text === null) throw fail(400, `can't open ${PASSWORDS_FILE} with this publish password (was it changed?)`);
+      data = JSON.parse(text);
+    } else {
+      data = { legacy: (await store.legacyPasswords?.()) ?? [] };
     }
-    return (await store.legacyPasswords?.()) ?? [];
+    // before per-essay passwords the file held one shared list: { passwords: [...] }
+    return { essays: { ...(data.essays ?? {}) }, legacy: [...(data.legacy ?? data.passwords ?? [])] };
   }
-  async function sealPasswords(passwords, key) {
-    return JSON.stringify(await seal(JSON.stringify({ passwords }), [key]), null, 2) + '\n';
+  async function sealSecrets({ essays, legacy }, key) {
+    const data = legacy.length ? { essays, legacy } : { essays };
+    return JSON.stringify(await seal(JSON.stringify(data), [key]), null, 2) + '\n';
   }
+  /**
+   * Adds the sealed password file to `tx`, keeping only entries for `privates` (the private essays once `tx` is
+   * applied) and the old shared list only while some private essay still has no password of its own.
+   */
+  async function saveSecrets(tx, secrets, key, privates) {
+    if (!strongKey(key)) throw fail(400, 'the publish password must be 12+ characters (and not the old default) before essay passwords can be saved');
+    const essays = Object.fromEntries(Object.entries(secrets.essays).filter(([s]) => privates.has(s)).sort(([a], [b]) => a.localeCompare(b)));
+    const legacy = [...privates].some((s) => !essays[s]) ? secrets.legacy : [];
+    tx.write(PASSWORDS_FILE, await sealSecrets({ essays, legacy }, key));
+  }
+  /** What the editor sees: every private essay, with its password, or null if it still uses the old shared list. */
+  const passwordView = (secrets, privates) =>
+    Object.fromEntries([...privates].sort().map((s) => [s, secrets.essays[s] ?? null]));
+
   /** One-time: lift the old local-only list into the sealed file so the deployed site can use it too. */
   async function migratePasswords(key) {
     if (!store.legacyPasswords || !strongKey(key) || (await store.read(PASSWORDS_FILE)) !== null) return false;
     const legacy = await store.legacyPasswords();
     if (!legacy.length) return false;
     const tx = newTx();
-    tx.write(PASSWORDS_FILE, await sealPasswords(legacy, key));
+    tx.write(PASSWORDS_FILE, await sealSecrets({ essays: {}, legacy }, key));
     await store.apply(tx.ops, 'reader passwords: seal list');
     log(`sealed ${legacy.length} reader password${legacy.length === 1 ? '' : 's'} into ${PASSWORDS_FILE}`);
     return true;
   }
 
-  async function openSealed(essay, passwords) {
+  const cleanPassword = (p) => {
+    const s = String(p ?? '').trim();
+    if (s.length > 200) throw fail(400, 'password too long');
+    return s;
+  };
+  /** No two private essays share a password: a reader who has one essay's password can open only that essay. */
+  function assertUnique(secrets, slug, password, privates) {
+    const norm = (p) => String(p).normalize('NFC');
+    const pw = norm(password);
+    for (const s of privates) {
+      if (s !== slug && secrets.essays[s] && norm(secrets.essays[s]) === pw) throw fail(400, `/essays/${s} already uses that password; every essay needs its own`);
+    }
+    const stillShared = [...privates].filter((s) => s !== slug && !secrets.essays[s]);
+    if (stillShared.length && secrets.legacy.some((p) => norm(p) === pw)) {
+      throw fail(400, `that is one of the old shared passwords, which still open /essays/${stillShared.join(', /essays/')}; pick another, or give ${stillShared.length === 1 ? 'that essay' : 'those essays'} their own first`);
+    }
+  }
+  /** Seal `text` so that only `password` opens it. `essay` tells the reader page not to try other saved passwords. */
+  const sealFor = async (slug, text, password) => JSON.stringify({ ...(await seal(text, [password])), essay: slug });
+
+  async function openSealed(essay, secrets) {
     const payload = JSON.parse(essay.body);
-    for (const p of passwords) {
+    const candidates = [...new Set([secrets.essays[essay.slug], ...secrets.legacy].filter(Boolean))];
+    for (const p of candidates) {
       const text = await unseal(payload, p);
       if (text !== null) return text;
     }
-    throw fail(409, `can't open "${essay.title}" with the saved reader passwords`);
+    throw fail(400, `can't open "${essay.title}" with its saved password`);
   }
 
   /** /essays/<slug>/img-*.png references -> data URIs (so a sealed essay carries its images). */
@@ -263,10 +310,18 @@ export function createPublisher({ store, verify, log = () => {} }) {
 
       if (pathname === '/__essays/delete') {
         const slug = String(body.slug ?? '');
-        await needEssay(slug);
+        const essay = await needEssay(slug);
         const tx = newTx();
         tx.remove(mdPath(slug));
         tx.removeDir(assetDir(slug));
+        if (essay.isPrivate) {
+          // forget its password too; deleting still works if the password file can't be opened with this key
+          try {
+            const privates = await privateSlugs();
+            privates.delete(slug);
+            await saveSecrets(tx, await readSecrets(key), key, privates);
+          } catch {}
+        }
         await store.apply(tx.ops, `essay: delete ${slug}`);
         log(`deleted /essays/${slug}`);
         return ok({ essays: await listEssays() });
@@ -276,48 +331,54 @@ export function createPublisher({ store, verify, log = () => {} }) {
         const slug = String(body.slug ?? '');
         const essay = await needEssay(slug);
         const makePrivate = !!body.private;
-        const passwords = await readPasswords(key);
+        const secrets = await readSecrets(key);
+        const privates = await privateSlugs();
+        if (makePrivate === essay.isPrivate) return ok({ essays: await listEssays(), passwords: passwordView(secrets, privates) });
         const tx = newTx();
-        if (makePrivate && !essay.isPrivate) {
-          if (!passwords.length) return bad(400, 'add a password for private essays first');
-          const sealed = await seal(await inlineImages(essay.body, slug), passwords);
-          tx.write(mdPath(slug), serialize({ ...essay, isPrivate: true }, JSON.stringify(sealed)));
+        if (makePrivate) {
+          const password = cleanPassword(body.password);
+          if (!password) return bad(400, 'give this essay a password first');
+          privates.add(slug);
+          assertUnique(secrets, slug, password, privates);
+          secrets.essays[slug] = password;
+          tx.write(mdPath(slug), serialize({ ...essay, isPrivate: true }, await sealFor(slug, await inlineImages(essay.body, slug), password)));
           tx.removeDir(assetDir(slug));
-        } else if (!makePrivate && essay.isPrivate) {
-          const plain = await openSealed(essay, passwords);
+        } else {
+          const plain = await openSealed(essay, secrets);
+          privates.delete(slug);
+          delete secrets.essays[slug];
           tx.removeDir(assetDir(slug));
           tx.write(mdPath(slug), serialize({ ...essay, isPrivate: false }, extractImages(plain, slug, tx)));
         }
-        if (tx.ops.length) await store.apply(tx.ops, `essay: ${slug} is now ${makePrivate ? 'private' : 'public'}`);
+        // making an essay public only drops its password from the file, which can wait if this key can't seal it
+        if (makePrivate || strongKey(key)) await saveSecrets(tx, secrets, key, privates);
+        await store.apply(tx.ops, `essay: ${slug} is now ${makePrivate ? 'private' : 'public'}`);
         log(`/essays/${slug} is now ${makePrivate ? 'private' : 'public'}`);
-        return ok({ essays: await listEssays() });
+        return ok({ essays: await listEssays(), passwords: passwordView(secrets, privates) });
       }
 
       if (pathname === '/__essays/passwords') {
-        const current = await readPasswords(key);
-        if (!Array.isArray(body.passwords)) return ok({ passwords: current });
+        const secrets = await readSecrets(key);
+        const privates = await privateSlugs();
+        if (body.slug === undefined) return ok({ passwords: passwordView(secrets, privates) });
 
-        if (!strongKey(key)) return bad(400, 'the publish password must be 12+ characters (and not the old default) before the reader password list can be saved');
-        const next = [...new Set(body.passwords.map((p) => String(p ?? '').trim()).filter(Boolean))];
-        if (next.some((p) => p.length > 200)) return bad(400, 'password too long');
-        const privates = (await listEssays()).filter((e) => e.private);
-        if (!next.length && privates.length) return bad(400, 'private essays need at least one password');
+        const slug = String(body.slug);
+        const essay = await needEssay(slug);
+        if (!essay.isPrivate) return bad(400, `/essays/${slug} is public; make it private to give it a password`);
+        const password = cleanPassword(body.password);
+        if (!password) return bad(400, 'type a password');
+        assertUnique(secrets, slug, password, privates);
+        if (secrets.essays[slug] === password) return ok({ passwords: passwordView(secrets, privates) });
 
-        const same = next.length === current.length && next.every((p) => current.includes(p));
+        // open it with what opens it now (its own password, or the old shared list) before changing anything
+        const text = await openSealed(essay, secrets);
+        secrets.essays[slug] = password;
         const tx = newTx();
-        if (!same && privates.length) {
-          // open everything with the old passwords before changing anything
-          const opened = [];
-          for (const e of privates) {
-            const essay = await readEssay(e.slug);
-            opened.push({ essay, text: await openSealed(essay, current) });
-          }
-          for (const { essay, text } of opened) tx.write(mdPath(essay.slug), serialize(essay, JSON.stringify(await seal(text, next))));
-        }
-        tx.write(PASSWORDS_FILE, await sealPasswords(next, key));
-        await store.apply(tx.ops, 'reader passwords: update');
-        log(`saved ${next.length} reader password${next.length === 1 ? '' : 's'}${same ? '' : `, re-sealed ${privates.length} private essay${privates.length === 1 ? '' : 's'}`}`);
-        return ok({ passwords: next, resealed: same ? 0 : privates.length });
+        tx.write(mdPath(slug), serialize(essay, await sealFor(slug, text, password)));
+        await saveSecrets(tx, secrets, key, privates);
+        await store.apply(tx.ops, `essay: new password for ${slug}`);
+        log(`new password for /essays/${slug}; re-sealed it`);
+        return ok({ passwords: passwordView(secrets, privates) });
       }
 
       if (pathname === '/__essays/publish') {
@@ -330,11 +391,26 @@ export function createPublisher({ store, verify, log = () => {} }) {
 
         const assets = Array.isArray(body.assets) ? body.assets : [];
         for (const a of assets) if (!ASSET.test(a?.name ?? '')) return bad(400, `bad asset name ${a?.name}`);
-        if ((await readEssay(slug)) && !body.overwrite) return bad(409, 'exists');
+        const previous = await readEssay(slug);
+        if (previous && !body.overwrite) return bad(409, 'exists');
 
+        // a private essay is sealed with its own password: the one sent, or (replacing it) the one it already has
         const isPrivate = !!body.private;
-        const passwords = isPrivate ? await readPasswords(key) : [];
-        if (isPrivate && !passwords.length) return bad(400, 'add a password for private essays first');
+        let secrets = null;
+        let privates = null;
+        let password = '';
+        if (isPrivate || previous?.isPrivate) {
+          privates = await privateSlugs();
+          if (isPrivate) privates.add(slug); else privates.delete(slug);
+          try { secrets = await readSecrets(key); } catch (e) { if (isPrivate) throw e; } // going public: the file can wait
+        }
+        if (isPrivate) {
+          password = cleanPassword(body.password) || secrets.essays[slug] || '';
+          if (!password) return bad(400, 'give this essay a password first');
+          assertUnique(secrets, slug, password, privates);
+          secrets.essays[slug] = password;
+          if (!strongKey(key)) return bad(400, 'the publish password must be 12+ characters (and not the old default) before essay passwords can be saved');
+        }
 
         // image bytes: staged by /__essays/asset (preferred, keeps requests small) or sent inline
         const bytes = new Map();
@@ -357,15 +433,19 @@ export function createPublisher({ store, verify, log = () => {} }) {
         const tx = newTx();
         tx.removeDir(assetDir(slug));
         if (isPrivate) {
-          tx.write(mdPath(slug), serialize({ title, date, isPrivate: true }, JSON.stringify(await seal(md, passwords))));
+          tx.write(mdPath(slug), serialize({ title, date, isPrivate: true }, await sealFor(slug, md, password)));
         } else {
           for (const [name, buf] of bytes) tx.write(`${assetDir(slug)}/${name}`, buf);
           tx.write(mdPath(slug), serialize({ title, date, isPrivate: false }, md));
         }
+        if (secrets && (isPrivate || strongKey(key))) await saveSecrets(tx, secrets, key, privates);
         const result = await store.apply(tx.ops, `essay: publish ${slug}${isPrivate ? ' (private)' : ''}`);
         const files = tx.ops.filter((o) => o.op === 'write').map((o) => o.path);
         log(`published /essays/${slug}${isPrivate ? ' (private)' : ` (${files.length} file${files.length === 1 ? '' : 's'})`}`);
-        return ok({ url: `/essays/${slug}`, files, private: isPrivate, mode: store.mode, commit: result?.url });
+        return ok({
+          url: `/essays/${slug}`, files, private: isPrivate, mode: store.mode, commit: result?.url,
+          ...(secrets ? { passwords: passwordView(secrets, privates) } : {}),
+        });
       }
 
       return bad(404, 'not found');
