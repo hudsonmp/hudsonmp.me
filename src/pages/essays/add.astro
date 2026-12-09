@@ -554,7 +554,7 @@ import '../../styles/editor.css';
   const liveNote = (what = 'put it live') =>
     publishMode === 'github' ? 'saved to GitHub; the site updates in about a minute' : `commit and deploy to ${what}`;
   const FLASH = 'essay-editor-flash';
-  type Essay = { slug: string; title: string; date: string; private: boolean };
+  type Essay = { slug: string; title: string; date: string; private: boolean; url?: string };
   let exists = false;
   let checkTimer = 0;
   let passwords: string[] = [];   // saved on the server
@@ -702,11 +702,11 @@ import '../../styles/editor.css';
       const t = document.createElement('span');
       t.className = 't';
       const a = document.createElement('a');
-      a.href = `/essays/${e.slug}`;
+      a.href = e.url || `/essays/${e.slug}`;
       a.textContent = e.title;
       const meta = document.createElement('span');
       meta.className = 'meta';
-      meta.textContent = ` /${e.slug}${e.date ? ' · ' + e.date : ''}`;
+      meta.textContent = ` /${e.slug}${e.date ? ' · ' + e.date : ''}${e.url ? ' · on ' + new URL(e.url).host : ''}`;
       t.append(a, meta);
 
       const label = document.createElement('label');
@@ -732,7 +732,8 @@ import '../../styles/editor.css';
         clearTimeout(armed);
         remove(e, del);
       });
-      li.append(t, label, del);
+      // a listing of an essay published elsewhere: only its own site can make it private
+      if (e.url) li.append(t, del); else li.append(t, label, del);
       return li;
     }));
   }

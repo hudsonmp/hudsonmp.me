@@ -96,13 +96,13 @@ export function createPublisher({ store, verify, log = () => {} }) {
     const src = await store.read(mdPath(slug));
     if (src === null) return null;
     const { meta, body } = parseFrontmatter(src);
-    return { slug, title: meta.title || slug, date: meta.date || '', isPrivate: meta.private === 'true', body };
+    return { slug, title: meta.title || slug, date: meta.date || '', isPrivate: meta.private === 'true', url: meta.url || '', body };
   }
   async function listEssays() {
     const names = (await store.list('src/essays')).filter((f) => f.endsWith('.md'));
     const all = (await Promise.all(names.map((f) => readEssay(f.slice(0, -3))))).filter(Boolean);
     return all
-      .map(({ slug, title, date, isPrivate }) => ({ slug, title, date, private: isPrivate }))
+      .map(({ slug, title, date, isPrivate, url }) => ({ slug, title, date, private: isPrivate, ...(url ? { url } : {}) }))
       .sort((a, b) => b.date.localeCompare(a.date) || a.slug.localeCompare(b.slug));
   }
 
