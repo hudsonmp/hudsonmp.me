@@ -14,6 +14,8 @@ export function getStaticPaths() {
 
 const { src, slug } = Astro.props;
 const { meta, body } = parseFrontmatter(src);
+// listed here, published elsewhere (mathetic.com): this address forwards there instead of keeping a second copy
+if (meta.url) return Astro.redirect(meta.url);
 const isPrivate = meta.private === 'true';
 // private essays ship only ciphertext; they are decrypted and rendered in the reader's browser
 const essay = isPrivate ? null : renderEssay(src, slug);

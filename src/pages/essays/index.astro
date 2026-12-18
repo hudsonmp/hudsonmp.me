@@ -7,7 +7,8 @@ const essays = Object.entries(files)
   .map(([path, src]) => {
     const slug = path.split('/').pop()!.replace(/\.md$/, '');
     const { meta } = parseFrontmatter(src);
-    return { slug, title: meta.title || slug, date: meta.date || '', isPrivate: meta.private === 'true' };
+    // an essay that lives elsewhere (mathetic.com) is listed here with `url:` and links there
+    return { slug, title: meta.title || slug, date: meta.date || '', isPrivate: meta.private === 'true', url: meta.url || '' };
   })
   .sort((a, b) => b.date.localeCompare(a.date) || a.slug.localeCompare(b.slug));
 ---
@@ -16,7 +17,7 @@ const essays = Object.entries(files)
     <ul class="essay-list">
       {essays.map((e) => (
         <li>
-          <a href={`/essays/${e.slug}`}>{e.title}</a>{e.isPrivate && <span class="private-tag"> (private)</span>}
+          <a href={e.url || `/essays/${e.slug}`}>{e.title}</a>{e.isPrivate && <span class="private-tag"> (private)</span>}
         </li>
       ))}
     </ul>
